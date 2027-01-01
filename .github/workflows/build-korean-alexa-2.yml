@@ -1,6 +1,5 @@
-
 # =====================================================================
-# 한국어(ko-KR) + Alexa 호출어(wn9_alexa) + 기기 에코 캔슬링(USE_DEVICE_AEC) + TF카드 MP3 펌웨어 자동 빌드
+# 한국어(ko-KR) + Alexa 호출어(wn9_alexa) + TF카드 MP3 펌웨어 자동 빌드 (AEC 끔 - 자기 목소리 에코 방지)
 #
 #  대상 보드 : Waveshare ESP32-S3-AUDIO-Board (기본 화면 JD9853)
 #  변형      : esp32-s3-audio-board-music  (FAT32 TF카드 /music MP3 + NAS 음악)
@@ -63,31 +62,10 @@ jobs:
           grep -q '"esp32-s3-audio-board-music"' "main/boards/${BOARD}/config.json"
           echo "확인 완료: 보드=${BOARD} / 변형=${VARIANT} / 언어=${LANGUAGE} / 호출어=${WAKE_WORD}"
 
-      - name: "3) Kconfig 패치(기기 AEC) · sdkconfig.defaults 옵션 주입"
+      - name: "3) sdkconfig.defaults 에 ko-KR · wn9_alexa 옵션 주입"
         run: |
           set -euo pipefail
-          # (1) main/Kconfig.projbuild 의 USE_DEVICE_AEC 허용 보드 목록에
-          #     BOARD_TYPE_WAVESHARE_ESP32_S3_AUDIO_BOARD 를 추가합니다 (멱등).
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("main/Kconfig.projbuild")
-          raw = p.read_text(encoding="utf-8")
-          marker = "BOARD_TYPE_WAVESHARE_ESP32_S3_AUDIO_BOARD"
-          target = "BOARD_TYPE_ATK_DNESP32S3_BOX3)"
-          start = raw.index("config USE_DEVICE_AEC")
-          end = raw.index("config USE_SERVER_AEC", start)
-          block = raw[start:end]
-          if marker not in block:
-              if target not in block:
-                  raise SystemExit(f"USE_DEVICE_AEC depends on 끝부분({target})을 찾지 못했습니다.")
-              block = block.replace(target, f"BOARD_TYPE_ATK_DNESP32S3_BOX3 || {marker})", 1)
-              p.write_text(raw[:start] + block + raw[end:], encoding="utf-8")
-              print(f"OK: USE_DEVICE_AEC 허용 보드에 {marker} 추가 완료")
-          else:
-              print(f"OK: USE_DEVICE_AEC 에 이미 {marker} 포함됨")
-          PY
-
-          # (2) 표식이 없을 때만 추가하므로 여러 번 실행해도 한 번만 들어갑니다.
+          # 표식이 없을 때만 추가하므로 여러 번 실행해도 한 번만 들어갑니다.
           if ! grep -q 'build-korean-alexa.yml: begin' sdkconfig.defaults; then
             {
               echo ''
@@ -99,14 +77,13 @@ jobs:
               echo 'CONFIG_SR_WN_WN9_ALEXA=y'
               echo '# 기본 중국어 호출어(wn9_nihaoxiaozhi_tts)는 끔'
               echo 'CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n'
-              echo '# 기기 에코 캔슬링(AEC) 켜기: 스피커 소리 빼고 사람 목소리 인식 개선'
-              echo 'CONFIG_USE_AUDIO_PROCESSOR=y'
-              echo 'CONFIG_USE_DEVICE_AEC=y'
+              echo '# 기기 에코 캔슬링(AEC) 끔 (마이크·스피커 미분리 시 자기 소리 듣고 혼자 말하는 현상 방지)'
+              echo 'CONFIG_USE_DEVICE_AEC=n'
               echo '# <<< build-korean-alexa.yml: end <<<'
             } >> sdkconfig.defaults
           fi
           echo "== sdkconfig.defaults 끝부분 =="
-          tail -n 16 sdkconfig.defaults
+          tail -n 14 sdkconfig.defaults
 
       - name: "4) 펌웨어 빌드: ko-KR · wn9_alexa · TF카드 MP3"
         run: |
@@ -148,9 +125,11 @@ jobs:
             echo "::error::기본 중국어 호출어(wn9_nihaoxiaozhi_tts)가 꺼지지 않았습니다."
             exit 1
           fi
-          # (3) 기기 에코 캔슬링(AEC)
-          grep -qx 'CONFIG_USE_AUDIO_PROCESSOR=y' sdkconfig
-          grep -qx 'CONFIG_USE_DEVICE_AEC=y' sdkconfig
+          # (3) 기기 에코 캔슬링(AEC) 꺼짐 확인 (AutoStop 모드 유지 -> 자기 소리 에코 방지)
+          if grep -q '^CONFIG_USE_DEVICE_AEC=y' sdkconfig; then
+            echo "::error::CONFIG_USE_DEVICE_AEC=y 가 켜져 있습니다."
+            exit 1
+          fi
           # (4) 이번 빌드에 함께 들어가야 하는 나머지 기능
           grep -qx 'CONFIG_AUDIO_BOARD_LCD_JD9853=y' sdkconfig      # 이 보드의 기본 화면
           grep -qx 'CONFIG_WAVESHARE_NAS_TF_MUSIC=y' sdkconfig     # TF카드 /music MP3 기능
@@ -158,7 +137,7 @@ jobs:
           # (5) 빌드가 실제로 ko-KR 문자열로 lang_config.h 를 만들었는지
           grep -q 'Language: ko-KR' main/assets/lang_config.h
 
-          echo "OK: sdkconfig 와 생성된 언어 헤더에 ko-KR / wn9_alexa / USE_DEVICE_AEC 가 정상 반영됐습니다."
+          echo "OK: sdkconfig 와 생성된 언어 헤더에 ko-KR / wn9_alexa (AEC 끔) 가 정상 반영됐습니다."
 
       - name: "6) 결과물 정리 · 체크섬 · 요약"
         run: |
@@ -177,10 +156,10 @@ jobs:
 
           ZIP_FILE="$(basename releases/*.zip)"
           {
-            echo "## 빌드 성공: 한국어(ko-KR) + Alexa(wn9_alexa) + 기기 AEC + TF카드 MP3"
+            echo "## 빌드 성공: 한국어(ko-KR) + Alexa(wn9_alexa) + TF카드 MP3 (AEC 끔)"
             echo ""
             echo "- 보드: \`${BOARD}\` / 변형: \`${VARIANT}\` (기본 화면 JD9853)"
-            echo "- 언어: \`${LANGUAGE}\` / 호출어: \`${WAKE_WORD}\` / 기기 AEC: \`CONFIG_USE_DEVICE_AEC=y\`"
+            echo "- 언어: \`${LANGUAGE}\` / 호출어: \`${WAKE_WORD}\` / 기기 AEC: \`끔 (AutoStop 모드)\`"
             echo "- ESP-IDF 이미지: \`espressif/idf:release-v6.1\`"
             echo "- 커밋: \`${GITHUB_SHA}\`"
             echo "- \`merged-binary.bin\`: $(stat -c%s dist/merged-binary.bin) 바이트"
