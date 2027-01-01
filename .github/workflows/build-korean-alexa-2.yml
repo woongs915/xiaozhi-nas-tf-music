@@ -1,0 +1,207 @@
+
+# =====================================================================
+# 한국어(ko-KR) + Alexa 호출어(wn9_alexa) + 기기 에코 캔슬링(USE_DEVICE_AEC) + TF카드 MP3 펌웨어 자동 빌드
+#
+#  대상 보드 : Waveshare ESP32-S3-AUDIO-Board (기본 화면 JD9853)
+#  변형      : esp32-s3-audio-board-music  (FAT32 TF카드 /music MP3 + NAS 음악)
+#  기반      : jianglixi-oss/xiaozhi-nas-tf-music (XiaoZhi v2.5.2)
+#
+#  사용법    : 이 파일을 Fork 한 본인 저장소의
+#                .github/workflows/build-korean-alexa.yml
+#              경로에 넣고, GitHub Actions 탭에서 [Run workflow] 한 번 누르면 됩니다.
+#  결과물    : Artifact(xiaozhi-esp32s3-audio-music-ko-KR-alexa) 안에
+#                merged-binary.bin  -> esptool-js 로 주소 0x0 에 플래싱
+#                v2.5.2_waveshare-esp32-s3-audio-board-music.zip (같은 파일의 압축판)
+#                SHA256SUMS.txt, build.log
+# =====================================================================
+name: 한국어 + Alexa + TF음악 펌웨어 빌드
+
+on:
+  # 'Run workflow' 버튼을 누를 때만 실행합니다. (push 할 때 자동으로 돌지 않음)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-korean-alexa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ko-KR + wn9_alexa + TF music (esp32-s3-audio-board)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container:
+      # 저장소의 docker/firmware-builder/Dockerfile 기본값과 같은 ESP-IDF 6.1 이미지.
+      # (저장소 요구: ESP-IDF 최소 6.0.1, 권장 6.1)
+      # 고정 태그를 쓰고 싶으면 espressif/idf:v6.1.1 또는 espressif/idf:v6.1 로 바꿀 수 있음.
+      image: espressif/idf:release-v6.1
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOARD: waveshare/esp32-s3-audio-board
+      VARIANT: esp32-s3-audio-board-music
+      LANGUAGE: ko-KR
+      WAKE_WORD: wn9_alexa
+      ARTIFACT_NAME: xiaozhi-esp32s3-audio-music-ko-KR-alexa
+
+    steps:
+      - name: "1) 저장소 내려받기"
+        uses: actions/checkout@v7
+
+      - name: "2) 빌드 환경 · 보드 · 언어 확인"
+        run: |
+          set -euo pipefail
+          source "$IDF_PATH/export.sh" >/dev/null
+          echo "ESP-IDF 버전: $(idf.py --version)"
+          # 저장소가 지원하는 언어 목록에 ko-KR 이 실제로 있는지 확인
+          python3 scripts/build.py --list-languages | grep -qx "${LANGUAGE}"
+          test -f "main/assets/locales/${LANGUAGE}/language.json"
+          test -f "main/boards/${BOARD}/config.json"
+          grep -q '"esp32-s3-audio-board-music"' "main/boards/${BOARD}/config.json"
+          echo "확인 완료: 보드=${BOARD} / 변형=${VARIANT} / 언어=${LANGUAGE} / 호출어=${WAKE_WORD}"
+
+      - name: "3) Kconfig 패치(기기 AEC) · sdkconfig.defaults 옵션 주입"
+        run: |
+          set -euo pipefail
+          # (1) main/Kconfig.projbuild 의 USE_DEVICE_AEC 허용 보드 목록에
+          #     BOARD_TYPE_WAVESHARE_ESP32_S3_AUDIO_BOARD 를 추가합니다 (멱등).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("main/Kconfig.projbuild")
+          raw = p.read_text(encoding="utf-8")
+          marker = "BOARD_TYPE_WAVESHARE_ESP32_S3_AUDIO_BOARD"
+          target = "BOARD_TYPE_ATK_DNESP32S3_BOX3)"
+          start = raw.index("config USE_DEVICE_AEC")
+          end = raw.index("config USE_SERVER_AEC", start)
+          block = raw[start:end]
+          if marker not in block:
+              if target not in block:
+                  raise SystemExit(f"USE_DEVICE_AEC depends on 끝부분({target})을 찾지 못했습니다.")
+              block = block.replace(target, f"BOARD_TYPE_ATK_DNESP32S3_BOX3 || {marker})", 1)
+              p.write_text(raw[:start] + block + raw[end:], encoding="utf-8")
+              print(f"OK: USE_DEVICE_AEC 허용 보드에 {marker} 추가 완료")
+          else:
+              print(f"OK: USE_DEVICE_AEC 에 이미 {marker} 포함됨")
+          PY
+
+          # (2) 표식이 없을 때만 추가하므로 여러 번 실행해도 한 번만 들어갑니다.
+          if ! grep -q 'build-korean-alexa.yml: begin' sdkconfig.defaults; then
+            {
+              echo ''
+              echo '# >>> build-korean-alexa.yml: begin >>>'
+              echo '# 한국어 UI (main/Kconfig.projbuild -> config LANGUAGE_KO_KR)'
+              echo 'CONFIG_LANGUAGE_KO_KR=y'
+              echo '# ESP-SR AFE WakeNet9 영어 호출어 "Alexa" (esp-sr 2.4.7 -> config SR_WN_WN9_ALEXA)'
+              echo 'CONFIG_USE_AFE_WAKE_WORD=y'
+              echo 'CONFIG_SR_WN_WN9_ALEXA=y'
+              echo '# 기본 중국어 호출어(wn9_nihaoxiaozhi_tts)는 끔'
+              echo 'CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n'
+              echo '# 기기 에코 캔슬링(AEC) 켜기: 스피커 소리 빼고 사람 목소리 인식 개선'
+              echo 'CONFIG_USE_AUDIO_PROCESSOR=y'
+              echo 'CONFIG_USE_DEVICE_AEC=y'
+              echo '# <<< build-korean-alexa.yml: end <<<'
+            } >> sdkconfig.defaults
+          fi
+          echo "== sdkconfig.defaults 끝부분 =="
+          tail -n 16 sdkconfig.defaults
+
+      - name: "4) 펌웨어 빌드: ko-KR · wn9_alexa · TF카드 MP3"
+        run: |
+          set -euo pipefail
+          source "$IDF_PATH/export.sh" >/dev/null
+          # scripts/build.py 가 --language/--wake-word 값을
+          #   build/xiaozhi-build.sdkconfig.defaults 라는 'sdkconfig defaults 조각'에 써넣고
+          #   (idf.py 에 SDKCONFIG_DEFAULTS 의 마지막 조각으로 전달되어 가장 우선 적용됨),
+          #   idf.py reconfigure 뒤 sdkconfig 에
+          #     CONFIG_LANGUAGE_KO_KR=y, CONFIG_USE_AFE_WAKE_WORD=y, CONFIG_SR_WN_WN9_ALEXA=y
+          #   가 반영됐는지 스스로 검사합니다(빠지면 여기서 빌드 실패).
+          # 이어서 build -> merge-bin -> releases/*.zip 패키징까지 한 번에 수행합니다.
+          python scripts/build.py "${BOARD}" \
+            --name "${VARIANT}" \
+            --language "${LANGUAGE}" \
+            --wake-word "${WAKE_WORD}" \
+            --zip 2>&1 | tee build.log
+
+      - name: "5) 실제 sdkconfig · 언어 헤더 반영 확인 (grep)"
+        run: |
+          set -euo pipefail
+          echo "== build.py 가 만든 sdkconfig defaults 조각 =="
+          cat build/xiaozhi-build.sdkconfig.defaults
+          echo
+          echo "== sdkconfig 에서 확인한 값 =="
+          grep -E '^CONFIG_(LANGUAGE_|SR_WN_|USE_AFE_WAKE_WORD|USE_AUDIO_PROCESSOR|USE_DEVICE_AEC|WAKE_WORD_DISABLED|AUDIO_BOARD_LCD_|WAVESHARE_NAS_TF_MUSIC|AUDIO_DECODER_MP3_SUPPORT)' sdkconfig || true
+          echo
+
+          # (1) 한국어 UI
+          grep -qx 'CONFIG_LANGUAGE_KO_KR=y' sdkconfig
+          if grep -q '^CONFIG_LANGUAGE_ZH_CN=y' sdkconfig; then
+            echo "::error::기본 언어가 중국어(zh-CN)로 남아 있습니다."
+            exit 1
+          fi
+          # (2) Alexa 호출어 (AFE WakeNet9)
+          grep -qx 'CONFIG_USE_AFE_WAKE_WORD=y' sdkconfig
+          grep -qx 'CONFIG_SR_WN_WN9_ALEXA=y' sdkconfig
+          if grep -q '^CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y' sdkconfig; then
+            echo "::error::기본 중국어 호출어(wn9_nihaoxiaozhi_tts)가 꺼지지 않았습니다."
+            exit 1
+          fi
+          # (3) 기기 에코 캔슬링(AEC)
+          grep -qx 'CONFIG_USE_AUDIO_PROCESSOR=y' sdkconfig
+          grep -qx 'CONFIG_USE_DEVICE_AEC=y' sdkconfig
+          # (4) 이번 빌드에 함께 들어가야 하는 나머지 기능
+          grep -qx 'CONFIG_AUDIO_BOARD_LCD_JD9853=y' sdkconfig      # 이 보드의 기본 화면
+          grep -qx 'CONFIG_WAVESHARE_NAS_TF_MUSIC=y' sdkconfig     # TF카드 /music MP3 기능
+          grep -qx 'CONFIG_AUDIO_DECODER_MP3_SUPPORT=y' sdkconfig
+          # (5) 빌드가 실제로 ko-KR 문자열로 lang_config.h 를 만들었는지
+          grep -q 'Language: ko-KR' main/assets/lang_config.h
+
+          echo "OK: sdkconfig 와 생성된 언어 헤더에 ko-KR / wn9_alexa / USE_DEVICE_AEC 가 정상 반영됐습니다."
+
+      - name: "6) 결과물 정리 · 체크섬 · 요약"
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build/merged-binary.bin dist/merged-binary.bin
+          cp releases/*.zip dist/
+          cp build.log dist/build.log
+          test -s dist/merged-binary.bin
+          ( cd dist && sha256sum merged-binary.bin *.zip ) > dist/SHA256SUMS.txt
+
+          echo "== dist =="
+          ls -lh dist
+          echo "== SHA256SUMS.txt =="
+          cat dist/SHA256SUMS.txt
+
+          ZIP_FILE="$(basename releases/*.zip)"
+          {
+            echo "## 빌드 성공: 한국어(ko-KR) + Alexa(wn9_alexa) + 기기 AEC + TF카드 MP3"
+            echo ""
+            echo "- 보드: \`${BOARD}\` / 변형: \`${VARIANT}\` (기본 화면 JD9853)"
+            echo "- 언어: \`${LANGUAGE}\` / 호출어: \`${WAKE_WORD}\` / 기기 AEC: \`CONFIG_USE_DEVICE_AEC=y\`"
+            echo "- ESP-IDF 이미지: \`espressif/idf:release-v6.1\`"
+            echo "- 커밋: \`${GITHUB_SHA}\`"
+            echo "- \`merged-binary.bin\`: $(stat -c%s dist/merged-binary.bin) 바이트"
+            echo "- \`${ZIP_FILE}\` (같은 파일의 압축판)"
+            echo ""
+            echo "아래 **Artifacts** 에서 \`${ARTIFACT_NAME}\` 을 내려받아 압축을 풀고,"
+            echo "\`merged-binary.bin\` 을 esptool-js 주소 \`0x0\` 으로 플래싱하세요."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "7) 아티팩트 업로드 (merged-binary.bin · zip · 체크섬 · 로그)"
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: "8) 빌드에 실패했을 때만: 빌드 로그를 아티팩트로 남김"
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}-build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 14
